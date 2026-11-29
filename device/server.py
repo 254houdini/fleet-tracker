@@ -1,0 +1,139 @@
+"""Run the virtual tracker and serve the 3D viewer.
+
+    py device\\server.py            then open http://127.0.0.1:8765
+
+Not connected to fleet-stream: "uplinked" batches are appended to device/outbox/uplink.ndjson, one JSON array
+per line, exactly as they would be POSTed to fleet-stream's ingest API (POST /pings, JSON array of ping v1).
+Connecting later means replacing FileUplink with an HTTP client that retries a batch unchanged on failure.
+
+Endpoints (127.0.0.1 only):
+  GET  /                  the viewer (viewer/index.html)
+  GET  /models/<file>     board.glb (viewer/models) and tracker_parts.glb (enclosure/out)
+  GET  /api/state         current device state as JSON
+  GET  /api/events        the same state as a Server-Sent Events stream, 5 per second
+  POST /api/control       {"action": "power" | "usb" | "coverage" | "esim" | "drain" | "deadzone"}
+"""
+import json, os, sys, threading, time, argparse, mimetypes
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from firmware import Tracker
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VIEWER = os.path.join(ROOT, 'viewer')
+MODELS = {'board.glb': os.path.join(VIEWER, 'models', 'board.glb'),
+          'tracker_parts.glb': os.path.join(ROOT, 'enclosure', 'out', 'tracker_parts.glb')}
+OUTBOX = os.path.join(ROOT, 'device', 'outbox')
+mimetypes.add_type('model/gltf-binary', '.glb')
+mimetypes.add_type('text/javascript', '.js')
+
+
+class FileUplink:
+    """Stand-in for the network: every batch is 'acknowledged' and written to a file."""
+    def __init__(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path = path
+
+    def __call__(self, batch):
+        with open(self.path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(batch, separators=(',', ':')) + '\n')
+        return True
+
+
+def make_handler(tracker):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = 'fleet-tracker-sim'
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def send_json(self, obj, code=200):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_file(self, path):
+            if not os.path.isfile(path):
+                return self.send_json({'error': 'not found'}, 404)
+            data = open(path, 'rb').read()
+            self.send_response(200)
+            self.send_header('Content-Type', mimetypes.guess_type(path)[0] or 'application/octet-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            path = self.path.split('?')[0]
+            if path in ('/', '/index.html'):
+                return self.send_file(os.path.join(VIEWER, 'index.html'))
+            if path.startswith('/models/'):
+                return self.send_file(MODELS.get(path[len('/models/'):], ''))
+            if path == '/api/state':
+                return self.send_json(tracker.snapshot())
+            if path == '/api/events':
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                try:
+                    while True:
+                        self.wfile.write(b'data: ' + json.dumps(tracker.snapshot()).encode() + b'\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+            name = os.path.normpath(path.lstrip('/'))
+            if name.startswith('..') or os.path.isabs(name):
+                return self.send_json({'error': 'not found'}, 404)
+            return self.send_file(os.path.join(VIEWER, name))
+
+        def do_POST(self):
+            if self.path != '/api/control':
+                return self.send_json({'error': 'not found'}, 404)
+            if self.headers.get('Origin') not in (None, f'http://{self.headers.get("Host")}'):
+                return self.send_json({'error': 'cross-origin request refused'}, 403)
+            n = min(int(self.headers.get('Content-Length') or 0), 1024)
+            try:
+                action = json.loads(self.rfile.read(n) or b'{}').get('action')
+                tracker.control(action)
+            except (ValueError, AttributeError) as e:
+                return self.send_json({'error': f'bad action: {e}'}, 400)
+            return self.send_json({'ok': True})
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--port', type=int, default=8765)
+    ap.add_argument('--vehicle-id', default='trk-0001')
+    ap.add_argument('--autostart', action='store_true', help='press the power key at start')
+    args = ap.parse_args()
+
+    tracker = Tracker(args.vehicle_id, sink=FileUplink(os.path.join(OUTBOX, 'uplink.ndjson')))
+    if args.autostart:
+        tracker.control('power')
+
+    def loop():
+        last = time.monotonic()
+        while True:
+            time.sleep(0.1)
+            now = time.monotonic()
+            tracker.tick(now - last)
+            last = now
+    threading.Thread(target=loop, daemon=True).start()
+
+    srv = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(tracker))
+    srv.daemon_threads = True
+    print(f'virtual tracker {args.vehicle_id}: http://127.0.0.1:{args.port}   (uplink -> {OUTBOX}\\uplink.ndjson)', flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

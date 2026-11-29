@@ -1,0 +1,11 @@
+﻿.venv/
+__pycache__/
+*.pyc
+hardware/tools/local-paths.ps1
+hardware/*-backups/
+hardware/fp-info-cache
+hardware/*.kicad_prl
+hardware/renders/*.rpt
+device/outbox/
+viewer/screenshot_check.png
+enclosure/out/*.step
