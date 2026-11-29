@@ -9,3 +9,4 @@ hardware/renders/*.rpt
 device/outbox/
 viewer/screenshot_check.png
 enclosure/out/*.step
+hardware/~*.lck
