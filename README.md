@@ -143,4 +143,8 @@ The schematic is in `hardware/fleet-tracker.kicad_sch`, with a vector copy in
 
 ## License
 
-MIT. See [LICENSE](LICENSE). three.js in `viewer/vendor/three` is MIT-licensed by its authors.
+MIT. See [LICENSE](LICENSE). Two exceptions:
+
+- three.js in `viewer/vendor/three` is MIT-licensed by its authors.
+- Three footprints in `hardware/lib/tracker.pretty` are modified copies from the KiCad library, so they stay
+  under CC BY-SA 4.0. See [its licence note](hardware/lib/tracker.pretty/LICENSE.md).
