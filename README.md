@@ -1,53 +1,146 @@
 # fleet-tracker
 
-The device side of [fleet-stream](../fleet-stream): a GPS tracker designed in KiCad, an enclosure designed in
-build123d, and a virtual tracker that runs the firmware logic on a PC and shows the device in 3D.
-It is not connected to fleet-stream yet.
+![The tracker case opening up: lid, antennas, PCB, battery, base](media/assembly.gif)
 
-| Part | What it is |
-|---|---|
-| `hardware/` | 62 x 46 mm, 4-layer PCB: Quectel BG95-M3 (LTE-M / NB-IoT / EGPRS + GNSS), MFF2 eSIM, USB-C charging, 1-cell LiPo, u.FL antennas. Schematic and board are generated from `hardware/tools/design.py`. ERC 0, DRC 0 (with schematic parity). |
-| `enclosure/` | Two-part case (74 x 58 x 22.6 mm) with standoffs, USB-C port, light pipes, power button, GNSS patch and LTE flex antenna under the lid. STEP + STL for printing. |
-| `device/` | Virtual tracker: boot, eSIM profile download, LTE-M attach, GNSS fix, ping buffering in dead zones, batch uplink, battery and brown-out. Pings use fleet-stream's ping v1 format. |
-| `viewer/` | Browser 3D view of board + case (explode, inside view, eSIM highlight), live device state, LEDs, controls and a route map. |
+## What
 
-## Run it
+A GPS tracker for vehicles, designed end to end and runnable on a PC:
+
+- **Hardware:** a 62 x 46 mm, 4-layer PCB built around a Quectel BG95-M3 (LTE-M / NB-IoT / EGPRS modem with
+  built-in GNSS), a soldered-down **MFF2 eSIM**, USB-C charging and a 1-cell LiPo. KiCad 10, generated from
+  Python. ERC and DRC are clean, with schematic parity.
+- **Enclosure:** a two-part case (74 x 58 x 22.6 mm) with a GNSS patch and an LTE flex antenna inside, light
+  pipes for the LEDs, a power button and a USB-C port. Modelled in build123d. STL files are ready to print.
+- **Virtual device:** the tracker's firmware logic running in Python. It boots, downloads an eSIM profile,
+  attaches to LTE-M, gets a GNSS fix and records pings. It buffers pings in dead zones and uploads them in
+  batches, and it models the battery, charging and brown-out.
+- **3D viewer:** the real board and case in the browser, driven live by the virtual device: the LEDs blink,
+  the USB plug goes in when charging, and the case explodes to show the eSIM.
+
+![The board turning over](media/board_spin.gif)
+
+## Why
+
+It's the device side of fleet-stream (a separate project, not public yet), a real-time fleet-tracking pipeline:
+simulator → ingest API → Redpanda → TimescaleDB / Redis → live map. The pipeline's simulator only produces
+JSON. This repo shows where those pings would really come from, and the behaviour the pipeline has to
+survive:
+
+- pings recorded while there is no network, uploaded late in a batch;
+- the same batch retried after a lost acknowledgement, with the same `event_id`s;
+- devices that go silent because the battery browned out or the eSIM profile was disabled.
+
+The pings use fleet-stream's ping v1 format, and a contract test checks them against fleet-stream's golden
+file. The virtual device isn't connected to fleet-stream yet: uploads go to a local file.
+
+## How it works
+
+![Inside the assembled tracker, lid see-through, USB-C cable ready to plug in](media/inside.png)
+
+**The board.** The BG95-M3 runs the tracker application itself (QuecOpen), so there is no separate
+microcontroller.
+
+| Block | Parts | Notes |
+|---|---|---|
+| Cellular + GNSS | U1 BG95-M3 | LTE Cat M1 / NB2 / EGPRS, GNSS on its own antenna input |
+| eSIM | U2 eUICC, MFF2 package | Wired to the modem's USIM interface with 22 Ω series resistors and a 10 kΩ data pull-up |
+| Antennas | J3 (LTE), J4 (GNSS) u.FL | Each behind a pi matching network (0 Ω plus two unfitted capacitors) for tuning on the bench |
+| Power | J1 USB-C, U3 MCP73831, J2 LiPo | 450 mA charging; the battery feeds the modem directly (VBAT 3.3–4.3 V), with a 100 µF bulk capacitor for transmit bursts |
+| Interface | SW1 power key, D1 network LED, D2 charge LED | D1 is driven through Q1 because NET_STATUS is 1.8 V logic |
+| Debug | TXD, RXD, 1V8, RST, STA, GND test pads | 1.8 V UART |
+
+The stack-up is signal + ground / ground plane / battery plane / signal + ground. Every ground and battery
+pad drops to its plane through its own via, so only the signals are routed. A custom grid router in
+`hardware/tools/gen_pcb.py` places and routes the whole board.
+
+**Switching on.** The power-on sequence below is rendered from the board, with the LEDs following the
+firmware's states:
+
+![USB-C plugged in, charge LED, power key, then the network LED through boot, eSIM, search, attached and uplink](media/power_on.gif)
+
+| State | What the firmware does | Network LED |
+|---|---|---|
+| BOOT | Modem starts its application; GNSS goes on (cold start) | off |
+| SIM_INIT | Reads the eUICC (EID, profiles) | off |
+| PROFILE_DOWNLOAD | No operator profile yet: requests one, the way an IoT eSIM does under GSMA SGP.32 | short blink every 2 s |
+| NET_SEARCH | Profile enabled, searching for LTE-M | short blink every 2 s |
+| ATTACHED | Registered; a ping every 5 s while moving (30 s when parked), uploaded in batches | short blink every 3 s |
+| uplink | Sends the buffered batch; on failure, retries the same pings with the same `event_id`s | fast flicker |
+| NO_SERVICE | Tunnel or disabled profile: keeps recording and buffering, nothing is dropped | short blink every 2 s |
+| BROWNOUT | Battery below 3.3 V: modem off | off |
+
+**The live view.** `device/server.py` runs the firmware at 10 ticks a second and streams its state to the
+viewer (Server-Sent Events). Buttons in the viewer drive the device: power key, USB-C, tunnel, eSIM on/off,
+route dead zone, drain battery.
+
+![The 3D viewer with live device state](media/viewer.png)
+
+![Show the eSIM: the case opened up around U2](media/viewer_esim.png)
+
+**Status and limits.** This is a design study, not a production device.
+
+- **Not reviewed for manufacture.** Check every footprint against its datasheet, especially the MFF2 eSIM pad
+  map (`hardware/tools/make_footprints.py`), which differs between eUICC vendors.
+- **RF is laid out, not designed.** The 0.3 mm antenna traces are a placeholder: the real 50 Ω width comes
+  from the fab's stack-up, and the matching networks need a VNA.
+- **Via-in-pad.** The vias under the module's inner ground pads must be filled and capped.
+- **Simulated identifiers.** The eSIM, operator and network are simulated, and the EID and ICCID are fake.
+- **Estimates.** Battery currents are rough averages, and the LED patterns are illustrative (check the BG95
+  datasheet for the real NET_STATUS timing).
+- **Simplified 3D models.** The BG95, eSIM and JST models are simple shapes built from nominal package sizes.
+
+## Run it locally
+
+You need **Python 3.14+** (for `uuid.uuid7`) and a browser. The device and viewer use only the standard
+library, and three.js is included in `viewer/vendor`, so the viewer works offline.
 
 ```
-py device\server.py          # then open http://127.0.0.1:8765
+git clone git@github.com:Jason-Omondi/fleet-tracker.git
+cd fleet-tracker
+py device\server.py           # macOS / Linux: python3 device/server.py
 ```
 
-Press **Power key** and watch: boot, eSIM profile download, network attach, GNSS fix, then pings.
-Try **Enter tunnel** (pings buffer on the device, nothing is lost), **Disable eSIM**, **Plug USB-C**,
-**Drain battery** (brown-out). Uplinked batches are written to `device/outbox/uplink.ndjson`, one JSON array
-per line, exactly what would be POSTed to fleet-stream's `POST /pings`.
+1. Open <http://127.0.0.1:8765>.
+2. Press **Power key**. Within about 30 s the device boots, gets an eSIM profile, attaches and gets a fix.
+3. Then try **Enter / leave tunnel**: pings turn orange (buffered) on the map and green once they're
+   uploaded. Also try **Plug / unplug USB-C**, **Disable / enable eSIM** and **Drain battery**.
 
-Tests: `py -m unittest discover -s device` (includes a contract test against fleet-stream's golden ping file).
+Uploaded batches are appended to `device/outbox/uplink.ndjson`, one JSON array per line: exactly the body
+fleet-stream's `POST /pings` takes.
 
-## Rebuild
+You can open the viewer in a particular state:
+- `http://127.0.0.1:8765/?explode=0.8&lid=0.15` opens the case and makes the lid see-through.
+- `http://127.0.0.1:8765/?esim=1` flies to the eSIM.
+
+Tests:
 
 ```
-# KiCad 10 bundled python
+py -m unittest discover -s device
+```
+
+### Rebuilding the design
+
+Only needed if you change the hardware or the case. It requires KiCad 10, and build123d for the 3D parts.
+
+```
+# board: KiCad's bundled python
 <kicad>\bin\python.exe hardware\tools\make_footprints.py
 <kicad>\bin\python.exe hardware\tools\gen_schematic.py
 <kicad>\bin\python.exe hardware\tools\gen_pcb.py
 kicad-cli pcb drc --refill-zones --save-board --schematic-parity hardware\fleet-tracker.kicad_pcb
 kicad-cli pcb export glb --user-origin 131x123mm --include-tracks --include-pads --include-silkscreen --include-soldermask --no-dnp -o viewer\models\board.glb hardware\fleet-tracker.kicad_pcb
 
-# build123d (python -m venv .venv; .venv\Scripts\pip install build123d==0.13.0)
-.venv\Scripts\python.exe hardware\tools\make_models.py    # STEP models KiCad doesn't ship
+# 3D parts and case: python -m venv .venv && .venv\Scripts\pip install build123d==0.13.0
+.venv\Scripts\python.exe hardware\tools\make_models.py
 .venv\Scripts\python.exe enclosure\enclosure.py
+
+# README images and animations (needs Pillow)
+py hardware\tools\make_media.py <kicad>\bin\kicad-cli.exe
 ```
 
-## Limits: read before ordering anything
+The schematic is in `hardware/fleet-tracker.kicad_sch`, with a vector copy in
+[`hardware/renders/fleet-tracker.svg`](hardware/renders/fleet-tracker.svg).
 
-- **Not reviewed for manufacture.** Check every footprint and pin against the datasheets, especially the
-  MFF2 eSIM pad map (`hardware/tools/make_footprints.py`), which differs between eUICC vendors.
-- **RF is not designed, only laid out.** The 0.3 mm antenna traces are a placeholder for 50 ohm. The real
-  width comes from the fab's stackup, and the pi networks (C7-C10) need tuning with a VNA.
-- **BG95 module inner pads use via-in-pad.** These vias must be filled and capped (an extra fab option).
-- **The eSIM and network are simulated.** The EID and ICCID are fake. A real IoT eSIM profile download
-  (GSMA SGP.32) needs an operator.
-- **Power figures are rough averages**, not measurements. LED blink patterns are illustrative; check the BG95
-  datasheet for the real NET_STATUS behaviour.
-- **3D models** for the BG95, eSIM and JST connector are simple shapes from nominal package dimensions.
+## License
+
+MIT. See [LICENSE](LICENSE). three.js in `viewer/vendor/three` is MIT-licensed by its authors.

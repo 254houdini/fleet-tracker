@@ -107,8 +107,8 @@
 
 <script type="importmap">
 { "imports": {
-  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  "three": "/vendor/three/three.module.js",
+  "three/addons/": "/vendor/three/addons/"
 } }
 </script>
 <script type="module">
@@ -141,10 +141,18 @@ addEventListener('resize', resize); resize();
 const loader = new GLTFLoader();
 const parts = {};          // name -> { obj, base }
 const LIFT = { case_lid: .045, button: .045, light_pipes: .045, gnss_patch: .032, gnss_patch_element: .032, gnss_feed: .032,
-               lte_antenna: .032, cable_lte: .016, cable_gnss: .016, battery: -.022, case_bottom: -.036 };
+               lte_antenna: .02, cable_lte: .01, cable_gnss: .016, battery: -.022, case_bottom: -.036,
+               usb_plug: 0, usb_plug_shell: 0 };
+const PLUG_OUT = 0.03;     // m the USB plug sits back from the port while unplugged
+let plugPos = PLUG_OUT;
 let lidMats = [], esim = null;
 
-function load(url) { return new Promise((ok, bad) => loader.load(url, ok, undefined, bad)); }
+const got = {};
+function progress(url, e) { got[url] = e.loaded; const mb = Object.values(got).reduce((a, b) => a + b, 0) / 1e6;
+  const el = $('loading'); if (el) el.textContent = `Loading 3D models... ${mb.toFixed(1)} MB`; }
+function load(url) { return new Promise((ok, bad) => loader.load(url, ok, (e) => progress(url, e), bad)); }
+addEventListener('error', (e) => { const el = $('loading'); if (el) el.textContent = 'Viewer error: ' + e.message; });
+addEventListener('unhandledrejection', (e) => { const el = $('loading'); if (el) el.textContent = 'Viewer error: ' + (e.reason && e.reason.message || e.reason); });
 Promise.all([load('/models/board.glb'), load('/models/tracker_parts.glb')]).then(([board, enc]) => {
   scene.add(board.scene);
   scene.add(enc.scene);
@@ -161,6 +169,10 @@ Promise.all([load('/models/board.glb'), load('/models/tracker_parts.glb')]).then
   if (esim) esim.traverse(m => { if (m.isMesh) { m.material = m.material.clone(); m.material.emissive = new THREE.Color(0x59a6ff); m.material.emissiveIntensity = 0; } });
   addLeds();
   $('loading').remove();
+  const q = new URLSearchParams(location.search);          // e.g. ?explode=0.8&lid=0.15&esim=1
+  if (q.has('explode')) { $('explode').value = q.get('explode'); applyExplode(); }
+  if (q.has('lid')) { $('opacity').value = q.get('lid'); $('opacity').oninput(); }
+  if (q.get('esim') === '1') setTimeout(() => $('showEsim').onclick(), 300);
 }).catch(e => { $('loading').textContent = 'Could not load models: ' + e.message; });
 
 // LEDs: board coordinates (mm, origin top-left) -> scene (m, origin board centre, y up)
@@ -276,6 +288,12 @@ renderer.setAnimationLoop((t) => {
   }
   controls.update();
   if (S) { setLed('net', S.powered && ledPattern(S.leds.net, t)); setLed('chg', S.leds.chg); }
+  const want = S && S.battery.charging ? 0 : PLUG_OUT;        // slide the USB-C plug in and out
+  plugPos += (want - plugPos) * 0.08;
+  for (const n of ['usb_plug', 'usb_plug_shell']) {
+    const p = parts[n]; if (!p) continue;
+    p.obj.position.x = p.base.x - plugPos; p.obj.visible = plugPos < PLUG_OUT * 0.98;
+  }
   if (esim) {
     const on = t < highlight;
     esim.traverse(m => { if (m.isMesh) m.material.emissiveIntensity = on ? 0.6 + 0.4 * Math.sin(t / 150) : 0; });
